@@ -2,10 +2,12 @@ require("dotenv").config();
 
 const express = require("express");
 const cors = require("cors");
-const mysql = require("mysql2/promise");
-const { Pool, types } = require("pg");
-
-types.setTypeParser(20, (value) => Number(value));
+const {
+  isPostgres,
+  getMysqlPool,
+  getPgPool,
+  dbQuery
+} = require("./db");
 
 const app = express();
 const PORT = Number(process.env.PORT || 5000);
@@ -15,7 +17,9 @@ const allowedOrigins = (process.env.FRONTEND_URL || "")
   .map((origin) => origin.trim())
   .filter(Boolean);
 
-const corsOptions = {
+app.disable("x-powered-by");
+
+app.use(cors({
   origin(origin, callback) {
     if (!origin || allowedOrigins.length === 0 || allowedOrigins.includes(origin)) {
       return callback(null, true);
@@ -26,62 +30,9 @@ const corsOptions = {
   methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
   allowedHeaders: ["Content-Type", "Authorization"],
   credentials: true
-};
+}));
 
-app.disable("x-powered-by");
-app.use(cors(corsOptions));
 app.use(express.json({ limit: "1mb" }));
-
-let mysqlPool;
-let pgPool;
-
-function isPostgres() {
-  return (process.env.DB_CLIENT || "mysql").toLowerCase() === "postgres";
-}
-
-function getMysqlPool() {
-  if (!mysqlPool) {
-    mysqlPool = mysql.createPool({
-      host: process.env.MYSQL_HOST || "localhost",
-      port: Number(process.env.MYSQL_PORT || 3306),
-      user: process.env.MYSQL_USER || "root",
-      password: process.env.MYSQL_PASSWORD || "",
-      database: process.env.MYSQL_DATABASE || "item_management_db",
-      waitForConnections: true,
-      connectionLimit: Number(process.env.MYSQL_CONNECTION_LIMIT || 10),
-      queueLimit: 0
-    });
-  }
-
-  return mysqlPool;
-}
-
-function getPgPool() {
-  if (!process.env.DATABASE_URL) {
-    throw new Error("DATABASE_URL is required when DB_CLIENT=postgres");
-  }
-
-  if (!pgPool) {
-    pgPool = new Pool({
-      connectionString: process.env.DATABASE_URL,
-      max: Number(process.env.PG_POOL_MAX || 5),
-      idleTimeoutMillis: 30000,
-      connectionTimeoutMillis: 10000
-    });
-  }
-
-  return pgPool;
-}
-
-async function dbQuery(mysqlSql, postgresSql, params = []) {
-  if (isPostgres()) {
-    const result = await getPgPool().query(postgresSql, params);
-    return result.rows;
-  }
-
-  const [rows] = await getMysqlPool().execute(mysqlSql, params);
-  return rows;
-}
 
 function asyncHandler(callback) {
   return function handler(req, res, next) {
@@ -108,11 +59,7 @@ function isValidDate(value) {
 }
 
 function normalizeBoolean(value) {
-  if (value === true || value === 1 || value === "1" || value === "true" || value === "on" || value === "yes") {
-    return true;
-  }
-
-  return false;
+  return value === true || value === 1 || value === "1" || value === "true" || value === "on" || value === "yes";
 }
 
 function normalizeItemInput(item, label) {
@@ -143,6 +90,7 @@ function validatePurchasePayload(body) {
   const errors = [];
   const purchaseDate = String(body.purchase_date || "").trim();
   const notes = body.notes ? String(body.notes).trim() : null;
+  const normalizedItems = [];
 
   if (!isValidDate(purchaseDate)) {
     errors.push("purchase_date must be a valid date in YYYY-MM-DD format");
@@ -151,8 +99,6 @@ function validatePurchasePayload(body) {
   if (!Array.isArray(body.items) || body.items.length === 0) {
     errors.push("items must contain at least one item");
   }
-
-  const normalizedItems = [];
 
   if (Array.isArray(body.items)) {
     body.items.forEach((item, index) => {
@@ -437,8 +383,14 @@ function handleDbError(error, res) {
 app.get("/", (req, res) => {
   res.json({
     success: true,
-    message: "Assignment backend is running",
-    database: isPostgres() ? "postgres" : "mysql"
+    message: "Assignment backend is running successfully",
+    database: isPostgres() ? "postgres" : "mysql",
+    endpoints: {
+      health: "/api/health",
+      itemTypes: "/api/item-types",
+      items: "/api/items",
+      purchases: "/api/purchases"
+    }
   });
 });
 
@@ -484,6 +436,15 @@ app.post("/api/item-types", asyncHandler(async (req, res) => {
   });
 }));
 
+app.get("/api/items", asyncHandler(async (req, res) => {
+  const rows = await getItems();
+
+  res.json({
+    success: true,
+    data: rows
+  });
+}));
+
 app.get("/api/items/stock-summary", asyncHandler(async (req, res) => {
   const rows = await dbQuery(
     `
@@ -507,15 +468,6 @@ app.get("/api/items/stock-summary", asyncHandler(async (req, res) => {
       GROUP BY stock_available
     `
   );
-
-  res.json({
-    success: true,
-    data: rows
-  });
-}));
-
-app.get("/api/items", asyncHandler(async (req, res) => {
-  const rows = await getItems();
 
   res.json({
     success: true,
